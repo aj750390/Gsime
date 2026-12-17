@@ -7,7 +7,7 @@ on:
         description: 'Direct download URL of the stock ROM (Fastboot, Recovery, or OTA zip)'
         required: true
       rom_type:
-        description: 'ROM Type (e.g., Pixel, OxygenOS, MIUI, OneUI, Flyme, ColorOS, Nubia)'
+        description: 'ROM Type (e.g., Pixel, Generic, HyperOS, OxygenOS, MIUI, OneUI, Flyme, ColorOS, Nubia)'
         required: true
         default: 'Pixel'
       target_type:
@@ -18,29 +18,49 @@ on:
         options:
           - 'AB'
           - 'A'
+      android_version:
+        description: 'Source Android version override (leave auto to detect Android 9-18 / API 28-38)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - 'auto'
+          - '18'
+          - '17'
+          - '16'
+          - '15'
+          - '14'
+          - '13'
+          - '12'
+          - '11'
+          - '10'
+          - '9'
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
+      - name: Checkout Gsime Repository
+        uses: actions/checkout@v4
+
       - name: Maximize Build Space
         run: |
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/local/lib/android
-          sudo rm -rf /opt/ghc
-          sudo rm -rf /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
           sudo apt-get clean
           df -h
 
-      - name: Install System Dependencies & Pip Wrapper
+      - name: Install System Dependencies, EROFS Tools & Payload Dumper
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             git python3 python3-pip python-is-python3 openjdk-11-jdk-headless \
-            p7zip-full unace unrar zip unzip simg2img \
-            brotli aria2 xz-utils e2fsprogs libfuse-dev
-          
+            p7zip-full unrar zip unzip android-sdk-libsparse-utils \
+            brotli aria2 xz-utils e2fsprogs libfuse-dev erofs-utils \
+            lz4 zstd file gawk rename attr curl wget \
+            autoconf automake build-essential liblz4-dev liblzma-dev \
+            libtool libzstd-dev pkg-config uuid-dev zlib1g-dev
+
           # Create an executable wrapper so any call to 'pip' routes to python3 -m pip
           sudo tee /usr/local/bin/pip > /dev/null << 'EOF'
           #!/usr/bin/env bash
@@ -49,51 +69,103 @@ jobs:
           sudo chmod +x /usr/local/bin/pip
           sudo cp -f /usr/local/bin/pip /usr/bin/pip
 
-          sudo python3 -m pip install --upgrade pip
-          sudo python3 -m pip install "protobuf>=3.19.0,<3.21.0" pycryptodome wheel setuptools
+          PIP_ARGS=""
+          if python3 -m pip install --help | grep -q -- '--break-system-packages'; then
+            PIP_ARGS="--break-system-packages"
+          fi
+          sudo python3 -m pip install $PIP_ARGS --ignore-installed \
+            "protobuf>=3.19.0,<3.21.0" pycryptodome wheel setuptools
 
-      - name: Clone Custom GSI Builder & Fix mke2fs Float Division
+          # Build modern erofs-utils (ZSTD/MicroLZMA/16K EROFS userspace extraction support)
+          if git clone --depth 1 --branch v1.9.4 https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git erofs-utils-src; then
+            (
+              set -e
+              cd erofs-utils-src
+              ./autogen.sh
+              ./configure --enable-lz4 --enable-lzma --with-zlib --with-libzstd --enable-fuse --enable-multithreading
+              make -j"$(nproc)"
+              sudo make install
+            ) || echo "Warning: erofs-utils source build failed; falling back to distro package"
+            rm -rf erofs-utils-src
+          else
+            echo "Warning: falling back to distro erofs-utils package"
+          fi
+          command -v fsck.erofs && fsck.erofs -V || true
+
+          # Install payload-dumper-rust for Android 15/16/17/18 ZSTD/PUFFDIFF payload.bin OTAs
+          curl -fsSL "https://github.com/rhythmcache/payload-dumper-rust/releases/latest/download/payload_dumper-linux-x86_64.zip" -o payload_dumper.zip
+          unzip -o -j payload_dumper.zip "*payload_dumper" -d /tmp/payload_dumper_bin || unzip -o payload_dumper.zip -d /tmp/payload_dumper_bin
+          sudo install -m 0755 /tmp/payload_dumper_bin/payload_dumper /usr/local/bin/payload_dumper
+          rm -rf payload_dumper.zip /tmp/payload_dumper_bin
+          payload_dumper --version || true
+
+      - name: Clone & Patch ErfanGSIsmod for Android 9-18
         run: |
           git clone --recurse-submodules https://github.com/aj750390/ErfanGSIsmod.git GSI-Tool
-          cd GSI-Tool
-          sudo bash setup.sh
-
-          # Patch mkuserimg_mke2fs across all extensions to enforce integer blocks
-          find tools/ -type f -exec sed -i -E 's|/ 4096|// 4096|g' {} +
-          find tools/ -type f -exec sed -i -E 's|/ block_size|// block_size|g' {} +
-          find tools/ -type f -exec sed -i -E 's|/int\(block_size\)|//int(block_size)|g' {} +
-          find tools/ -type f -exec sed -i -E 's|str\(blocks\)|str(int(float(blocks)))|g' {} +
-          find tools/ -type f -exec sed -i -E 's|str\(int\(blocks\)\)|str(int(float(blocks)))|g' {} +
-
-          echo "mke2fs integer division patch complete."
+          (
+            cd GSI-Tool
+            # Pre-clone Firmware_extractor so patcher can update extractor.sh before url2GSI runs
+            CI=true bash update.sh
+          )
+          bash scripts/patch_gsi_tool.sh "$PWD/GSI-Tool" "$PWD/overrides"
+          (
+            cd GSI-Tool
+            sudo bash setup.sh
+          )
 
       - name: Build GSI
         run: |
+          TARGET_ARG=":${{ github.event.inputs.target_type }}"
+          if [ "${{ github.event.inputs.target_type }}" = "A" ]; then
+            TARGET_ARG=":Aonly"
+          fi
           cd GSI-Tool
-          sudo -E PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python bash url2GSI.sh \
+          sudo -E \
+            PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python \
+            GSI_ANDROID_VERSION="${{ github.event.inputs.android_version }}" \
+            bash url2GSI.sh \
             "${{ github.event.inputs.rom_url }}" \
             "${{ github.event.inputs.rom_type }}" \
-            ":${{ github.event.inputs.target_type }}"
+            "$TARGET_ARG"
 
       - name: Fix Permissions & Compress Output Images
+        id: gsi_meta
         run: |
-          sudo chown -R $USER:$USER GSI-Tool/output
+          sudo chown -R "$USER:$USER" GSI-Tool/output
           cd GSI-Tool/output
           ls -lh
 
-          # Verify the image was built and is not 0 bytes
-          for img in *.img; do
+          shopt -s nullglob
+          imgs=( *.img )
+          if [ ${#imgs[@]} -eq 0 ]; then
+            echo "ERROR: No .img files were generated in GSI-Tool/output!"
+            exit 1
+          fi
+
+          DETECTED_VER=""
+          for img in "${imgs[@]}"; do
             if [ ! -s "$img" ]; then
               echo "ERROR: $img is 0 bytes. Image creation failed!"
               exit 1
+            fi
+            if [ -z "$DETECTED_VER" ]; then
+              # Filename format: <rom>-<type>-<ver>-<date>-ErfanGSI.img
+              DETECTED_VER=$(echo "$img" | sed -nE 's/^.*-(AB|Aonly)-([0-9]+)-[0-9]{8}-ErfanGSI\.img$/\2/p')
             fi
             echo "Compressing $img..."
             xz -9 -T0 -v "$img"
           done
 
+          if [ -z "$DETECTED_VER" ] && [ "${{ github.event.inputs.android_version }}" != "auto" ]; then
+            DETECTED_VER="${{ github.event.inputs.android_version }}"
+          fi
+          echo "android_ver=${DETECTED_VER:-Unknown}" >> "$GITHUB_OUTPUT"
+
       - name: Upload Output Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.event.inputs.rom_type }}-Android16-GSI
-          path: GSI-Tool/output/*.img.xz
+          name: ${{ github.event.inputs.rom_type }}-Android${{ steps.gsi_meta.outputs.android_ver }}-GSI
+          path: |
+            GSI-Tool/output/*.img.xz
+            GSI-Tool/output/*.txt
           retention-days: 5
